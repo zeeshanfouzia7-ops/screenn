@@ -1,0 +1,177 @@
+app:
+  name: AI_Meta_Screening
+  theme: Material
+  forms:
+    - name: Form1
+      code: |
+        from anvil import *
+        import anvil.server
+
+        class Form1(Form1Template):
+            def __init__(self, **properties):
+                self.init_components(**properties)
+                self.results_list = []
+
+            def screen_button_click(self, **event_args):
+                title = self.title_box.text
+                abstract = self.abstract_box.text
+                population = self.population_box.text
+                intervention = self.intervention_box.text
+                comparison = self.comparison_box.text
+                outcome = self.outcome_box.text
+
+                ai_output, flags = anvil.server.call('screen_single_paper',
+                                                     title, abstract, population,
+                                                     intervention, comparison, outcome)
+
+                # Color coding
+                if '"Include"' in ai_output:
+                    self.output_box.bg = '#d4edda'  # green
+                elif '"Maybe"' in ai_output:
+                    self.output_box.bg = '#fff3cd'  # yellow
+                else:
+                    self.output_box.bg = '#f8d7da'  # red
+
+                # Add flags symbols
+                flag_texts = [f"{k} ⚠️" for k, v in flags.items() if v]
+                self.output_box.text = ai_output + "\n\nFlags: " + ", ".join(flag_texts)
+
+            def csv_loader_change(self, file, **event_args):
+                self.results_list = anvil.server.call('screen_csv', file)
+                text_output = ""
+                for r in self.results_list:
+                    color = 'Include' if '"Include"' in r['AI_Output'] else 'Maybe' if '"Maybe"' in r['AI_Output'] else 'Exclude'
+                    text_output += f"Title: {r['Title']}\nDecision: {color}\nFlags: {', '.join([k+' ⚠️' for k,v in r['Flags'].items() if v])}\n\n"
+                self.output_box.text = text_output
+
+            def download_csv_button_click(self, **event_args):
+                if self.results_list:
+                    csv_file = anvil.server.call('results_to_csv', self.results_list)
+                    alert("CSV downloaded. Save manually from server-side.")  # User can use download link
+      design:
+        components:
+          - type: TextBox
+            name: population_box
+            placeholder: Population (mandatory)
+          - type: TextBox
+            name: intervention_box
+            placeholder: Intervention (mandatory)
+          - type: TextBox
+            name: comparison_box
+            placeholder: Comparison (optional)
+          - type: TextBox
+            name: outcome_box
+            placeholder: Outcome (optional)
+          - type: TextBox
+            name: title_box
+            placeholder: Title
+          - type: TextArea
+            name: abstract_box
+            placeholder: Abstract
+          - type: Button
+            name: screen_button
+            text: Screen Paper
+          - type: FileLoader
+            name: csv_loader
+          - type: TextArea
+            name: output_box
+            placeholder: AI Output
+          - type: Button
+            name: download_csv_button
+            text: Download Batch Results
+
+  server_modules:
+    - name: ServerModule
+      code: |
+        import openai, pandas as pd, re
+        from anvil import secrets
+        from io import StringIO
+
+        openai.api_key = secrets.get_secret("OPENAI_API_KEY")
+
+        def flag_non_includable_study(title, abstract):
+            text = (title + " " + abstract).lower()
+            return {
+                "flagged_review": bool(re.search(r"\b(systematic review|meta[- ]analysis|review article)\b", text)),
+                "flagged_editorial": bool(re.search(r"\b(editorial|letter|commentary|opinion)\b", text)),
+                "flagged_animal_study": bool(re.search(r"\b(rat|mouse|mice|animal study|preclinical)\b", text)),
+                "flagged_protocol": bool(re.search(r"\b(protocol|study protocol|trial protocol)\b", text))
+            }
+
+        def generate_ai_prompt(title, abstract, population, intervention, comparison, outcome, flags):
+            prompt = f"""
+You are a medical research assistant performing title and abstract screening for a systematic review.
+Rules:
+- Only use title and abstract.
+- Population (P) and Intervention (I) are mandatory; Comparison (C) and Outcome (O) optional.
+- Use flags: {flags}
+PICO:
+Population: {population}
+Intervention: {intervention}
+Comparison: {comparison}
+Outcome: {outcome}
+STUDY:
+Title: {title}
+Abstract: {abstract}
+STEP 1: Eligibility
+- Human study? Yes/No/Unclear
+- Original research? Yes/No/Unclear
+- Study design: RCT / cohort / case-control / review / other
+STEP 2: PICO Matching
+- Population match: Yes / Partial / No
+- Intervention match: Yes / Partial / No
+- Comparison match: Yes / Partial / No
+- Outcome match: Yes / Partial / No
+STEP 3: Reasoning
+- Explain in 1–2 sentences why each PICO element matches or not.
+STEP 4: Decision
+- Include / Exclude / Maybe
+- Confidence 0–100%
+STEP 5: Justification
+- Explain clearly why included/excluded
+- Mention which P/I element caused exclusion, C/O optional
+STRICT JSON OUTPUT:
+{{
+  "human_study": "",
+  "original_research": "",
+  "study_design": "",
+  "population_match": "",
+  "intervention_match": "",
+  "comparison_match": "",
+  "outcome_match": "",
+  "decision": "",
+  "confidence": "",
+  "reasoning": "",
+  "justification": ""
+}}
+"""
+            return prompt
+
+        def screen_single_paper(title, abstract, population, intervention, comparison, outcome):
+            flags = flag_non_includable_study(title, abstract)
+            prompt = generate_ai_prompt(title, abstract, population, intervention, comparison, outcome, flags)
+            response = openai.ChatCompletion.create(
+                model="gpt-4",
+                messages=[{"role":"user","content":prompt}],
+                temperature=0
+            )
+            ai_output = response.choices[0].message['content']
+            return ai_output, flags
+
+        def screen_csv(file_bytes):
+            df = pd.read_csv(file_bytes)
+            results = []
+            for _, row in df.iterrows():
+                ai_output, flags = screen_single_paper(
+                    row['Title'], row['Abstract'], row['Population'], row['Intervention'],
+                    row.get('Comparison',''), row.get('Outcome','')
+                )
+                results.append({"Title": row['Title'], "AI_Output": ai_output, "Flags": flags})
+            return results
+
+        def results_to_csv(results):
+            df = pd.DataFrame(results)
+            csv_buffer = StringIO()
+            df.to_csv(csv_buffer, index=False)
+            csv_buffer.seek(0)
+            return csv_buffer
